@@ -20,7 +20,7 @@ n['smoothed_curve'].setFlag(0x0000000000000080)
 n['lookup_curve'].clearFlag(0x0000000000000002)
 n['smooth_strength'].setFlag(0x0000000000000002)
 n['smooth_strength'].setRange(1,50)
-n['smooth_strength'].setDefaultValue([10])
+n['smooth_strength'].setDefaultValue([5])
 n['transition_ratio'].setDefaultValue([0.1])
 
 h_knobs['oflowVectorDetailLocal'].setVisible(True)
