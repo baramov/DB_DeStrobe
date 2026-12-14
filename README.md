@@ -6,12 +6,12 @@ A gizmo for Foundry Nuke designed to smooth out jerky object or camera motion vi
 
 ## Core Features
 
-* **Speed-Only Smoothing:** <br>Eliminates stutters, jitter, and uneven movement via optical flow retiming. The tracked path is preserved exactly — only the timing changes, so the object follows the same positions but with a smoother velocity profile.
-* **Partial or Full Length Smoothing:** <br>Smoothly eases in and out at the start and end of your track, making it effortless to fix a specific problematic section without visible speed jumps.
-* **Reversal-Aware Strength Limit:** <br>Detects sustained direction changes and reports a safe Strength ceiling in the Info panel. Direction changes shorter than 5 frames are treated as jitter and do not limit the strength.
-* **Handles Complex Motion:** <br>Reliably smooths erratic, back-and-forth, or oscillating movements without unwanted frame freezes or backwards jumps.
+* **Retime Smoothing:** <br>Eliminates stutters, jitter, and uneven movement via optical flow retiming. 
+* **Partial or Full Length Smoothing:** <br>Smoothly eases in and out of the track, making it effortless to fix a specific problematic section.
+* **Reversal-Aware Strength Limit:** <br>Detects sustained direction changes and reports a safe Strength in the Info panel.
+* **Handles Complex Motion:** <br>Reliably smooths erratic and oscillating movements.
 * **Flexible Retime Choice:** <br>Switch between **OFlow** (standard Nuke) and **Kronos** (NukeX) in a single click.
-* **Curve Editor Inspection:** <br>Compare original and smoothed curves directly in the Curve Editor for clear visual feedback.
+* **Curve Editor Inspection:** <br>Compare original and smoothed curves directly in the Curve Editor.
 
 ---
 
