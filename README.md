@@ -2,6 +2,8 @@
 
 A gizmo for Foundry Nuke designed to smooth out jerky object or camera motion via optical flow retiming, driven by a smoothed tracking curve.
 
+<p align="center"><img width="2000" height="1484" alt="DB_DeStrobe_v2 0 0" src="https://github.com/user-attachments/assets/ed26bcbc-7869-4a96-bdb4-c2e75f730fbd" /></p>
+
 ---
 
 ## Core Features
