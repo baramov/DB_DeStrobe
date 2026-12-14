@@ -1,13 +1,16 @@
 import nuke
 import math
+import bisect
+import textwrap
 import contextlib
 
 STRENGTH_RANGE = (1, 50)
 TRANSITION_RANGE = (0.01, 0.50)
-TEMPORAL_RANGE = (0.1, 10.0)
 TRANSITION_ZONE_MIN = 2
+REVERSAL_MIN_FRAMES = 5
 MOTION_EPS = 1e-6
 SHORT_TRACK_WARN = 10
+INFO_WIDTH = 50
 RETIMER_CLASSES = ('Kronos', 'OFlow2')
 
 K_LOOKUP = 'lookup_curve'
@@ -16,7 +19,6 @@ K_SMOOTH = 'smoothed_curve'
 K_INFO = 'info_text'
 K_STRENGTH = 'smooth_strength'
 K_TRANS = 'transition_ratio'
-K_TEMPORAL = 'temporal_weight'
 
 K_TRACK_TRANSLATE = 'translate'
 
@@ -26,32 +28,11 @@ K_RETIME_LAST = 'input.last'
 K_RETIME_FRAME = 'timingFrame2'
 V_TIMING_FRAME = 'Frame'
 
-REQUIRED_KNOBS = (K_LOOKUP, K_ORIG, K_SMOOTH, K_INFO,
-                  K_STRENGTH, K_TRANS, K_TEMPORAL)
+REQUIRED_KNOBS = (K_LOOKUP, K_ORIG, K_SMOOTH, K_INFO, K_STRENGTH, K_TRANS)
 
 
 def _clamp(value, lo, hi):
     return max(lo, min(hi, value))
-
-
-def _median(values):
-    ordered = sorted(values)
-    n = len(ordered)
-    if n == 0:
-        return 0.0
-    mid = n // 2
-    if n % 2:
-        return ordered[mid]
-    return 0.5 * (ordered[mid - 1] + ordered[mid])
-
-
-def _motion_scale(original_curve_data):
-    steps = []
-    for i in range(1, len(original_curve_data)):
-        px, py, _ = original_curve_data[i - 1]
-        cx, cy, _ = original_curve_data[i]
-        steps.append(math.hypot(cx - px, cy - py))
-    return _median(steps)
 
 
 def _missing_knobs(gizmo):
@@ -61,6 +42,40 @@ def _missing_knobs(gizmo):
 
 def _join_warnings(messages):
     return "<br>".join([m for m in messages if m])
+
+
+def _wrap_info(text):
+    parts = []
+    for segment in text.split("<br>"):
+        segment = segment.strip()
+        if not segment:
+            parts.append("")
+            continue
+        wrapped = textwrap.wrap(segment, width=INFO_WIDTH,
+                                break_long_words=False,
+                                break_on_hyphens=False)
+        parts.extend(wrapped if wrapped else [""])
+    return "<br>".join(parts)
+
+
+def _format_info(stats, warning_msg):
+    parts = []
+    for label, value in stats:
+        for piece in _wrap_info("%s: %s" % (label, value)).split("<br>"):
+            parts.append("<font size=3>%s</font>" % piece)
+    html = "<br>".join(parts)
+
+    if warning_msg:
+        warn_parts = ["<font size=3 color=yellow><b>WARNING:</b></font>"]
+        for piece in _wrap_info(warning_msg).split("<br>"):
+            if piece:
+                warn_parts.append(
+                    "<font size=3 color=yellow><b>%s</b></font>" % piece)
+            else:
+                warn_parts.append("")
+        html += "<br><br>" + "<br>".join(warn_parts)
+
+    return html
 
 
 def _force_linear(knob, indices=None):
@@ -126,40 +141,30 @@ def _iter_retimers(gizmo):
             yield node
 
 
-def _format_info(input_range_info, smooth_range_info, warning_msg):
-    html = ("<font size=3>Input Range: %s</font><br>"
-            "<font size=3>Smooth Range: %s</font>"
-            % (input_range_info, smooth_range_info))
-    if warning_msg:
-        html += ("<br><br><font size=3 color=yellow><b>WARNING: %s</b></font>"
-                 % warning_msg)
-    return html
-
-
 def get_sequence_range(gizmo):
     source = gizmo.input(0)
     if source is None:
-        return None, None, "No image connected to IMAGE input."
+        return None, None, "No image connected to input 0."
 
     try:
         first = int(source.firstFrame())
         last = int(source.lastFrame())
     except Exception as exc:
-        return None, None, "Cannot read frame range from IMAGE input: %s" % exc
+        return None, None, "Cannot read frame range from input 0: %s" % exc
 
     if first > last:
-        return None, None, "IMAGE input frame range is empty."
+        return None, None, "Input 0 frame range is empty."
 
     return first, last, None
 
 
 def get_tracker_data(tracker_node):
     if tracker_node is None:
-        return None, "", "No tracker connected to TRACKER input."
+        return None, "", "No tracker connected to input 1."
 
     node_class = tracker_node.Class()
     if not node_class.startswith('Tracker'):
-        return None, "", "TRACKER input must be a Tracker node, got %s." % node_class
+        return None, "", "Input 1 must be a Tracker node, got %s." % node_class
 
     if K_TRACK_TRANSLATE not in tracker_node.knobs():
         return None, "", "Tracker node missing '%s' knob." % K_TRACK_TRANSLATE
@@ -196,8 +201,8 @@ def get_tracker_data(tracker_node):
 
     if track_length < SHORT_TRACK_WARN:
         warning_msgs.append(
-            "Track is very short (%d frames). Smoothing may be ineffective."
-            % track_length)
+            "Track is very short (%d frames). "
+            "Smoothing may be ineffective." % track_length)
 
     if min(first_frames) != max(first_frames) or max(last_frames) != min(last_frames):
         warning_msgs.append(
@@ -239,123 +244,178 @@ def check_retimers(gizmo):
         script = node[K_RETIME_FRAME].toScript()
         if K_LOOKUP not in script:
             problems.append(
-                "%s: '%s' is not linked to parent.%s. Retime will have no effect."
+                "%s: '%s' is not linked to parent.%s. "
+                "Retime will have no effect."
                 % (label, K_RETIME_FRAME, K_LOOKUP))
 
     return problems
 
 
-def smooth_curve(original_curve_data, strength, transition_ratio):
+def _motion_period(data, min_frames):
+    count = len(data)
+    span = max(1, int(min_frames))
+
+    if count < span + 2:
+        return float(max(count - 1, 1)), 0
+
+    vectors = []
+    for i in range(count - span):
+        ax, ay, _ = data[i]
+        bx, by, _ = data[i + span]
+        vectors.append((bx - ax, by - ay))
+
+    reversals = 0
+    for i in range(len(vectors) - 1):
+        ax, ay = vectors[i]
+        bx, by = vectors[i + 1]
+        if ax * bx + ay * by < 0.0:
+            reversals += 1
+
+    half_period = (count - 1) / float(max(reversals, 1))
+    return half_period, reversals
+
+
+def _arc_length(data):
+    arc = [0.0]
+    for i in range(1, len(data)):
+        px, py, _ = data[i - 1]
+        cx, cy, _ = data[i]
+        arc.append(arc[-1] + math.hypot(cx - px, cy - py))
+    return arc
+
+
+def smooth_arc_length(original_curve_data, strength, transition_ratio):
     count = len(original_curve_data)
+    arc = _arc_length(original_curve_data)
     if count == 0:
-        return []
+        return arc, [], 0
 
     strength = int(_clamp(strength, *STRENGTH_RANGE))
     ratio = _clamp(transition_ratio, *TRANSITION_RANGE)
     transition_zone = max(TRANSITION_ZONE_MIN, int(count * ratio))
+    total = arc[-1]
 
     kernel_cache = {}
-    smoothed_curve_data = []
+    smoothed = []
+    forced = 0
 
     for i in range(count):
-        x, y, frame = original_curve_data[i]
-
-        edge_distance = min(i, count - 1 - i)
-        falloff = min(1.0, edge_distance / float(transition_zone))
+        edge = min(i, count - 1 - i)
+        falloff = min(1.0, edge / float(transition_zone))
 
         if falloff == 0.0:
-            smoothed_curve_data.append((x, y, frame))
-            continue
+            value = arc[i]
+        else:
+            kernel = kernel_cache.get(falloff)
+            if kernel is None:
+                window = int(strength * falloff)
+                sigma = (strength / 3.0) * falloff
+                inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma)
+                weights = [math.exp(-(d * d) * inv_two_sigma_sq)
+                           for d in range(window + 1)]
+                kernel = (window, weights)
+                kernel_cache[falloff] = kernel
 
-        kernel = kernel_cache.get(falloff)
-        if kernel is None:
-            window = int(strength * falloff)
-            sigma = (strength / 3.0) * falloff
-            inv_two_sigma_sq = 1.0 / (2.0 * sigma * sigma)
-            weights = [math.exp(-(d * d) * inv_two_sigma_sq)
-                       for d in range(window + 1)]
-            kernel = (window, weights)
-            kernel_cache[falloff] = kernel
+            window, weights = kernel
+            start = max(0, i - window)
+            end = min(count, i + window + 1)
 
-        window, weights = kernel
-        start = max(0, i - window)
-        end = min(count, i + window + 1)
+            acc = 0.0
+            weight_sum = 0.0
+            for j in range(start, end):
+                weight = weights[abs(i - j)]
+                acc += arc[j] * weight
+                weight_sum += weight
+            value = acc / weight_sum
 
-        weighted_x = 0.0
-        weighted_y = 0.0
-        weight_sum = 0.0
-        for j in range(start, end):
-            weight = weights[abs(i - j)]
-            weighted_x += original_curve_data[j][0] * weight
-            weighted_y += original_curve_data[j][1] * weight
-            weight_sum += weight
+        if value < 0.0:
+            value = 0.0
+        elif value > total:
+            value = total
 
-        smoothed_curve_data.append(
-            (weighted_x / weight_sum, weighted_y / weight_sum, frame))
+        if smoothed and value < smoothed[-1]:
+            value = smoothed[-1]
+            forced += 1
 
-    return smoothed_curve_data
+        smoothed.append(value)
+
+    return arc, smoothed, forced
 
 
-def lookup_curve(original_curve_data, smoothed_curve_data, temporal_weight):
-    if not original_curve_data or not smoothed_curve_data:
+def lookup_curve(original_curve_data, arc, smoothed_arc):
+    count = len(original_curve_data)
+    if count == 0 or not smoothed_arc:
+        return [], 0.0
+
+    frames = [p[2] for p in original_curve_data]
+    total = arc[-1]
+
+    if total <= MOTION_EPS:
+        return [(f, float(f)) for f in frames], 0.0
+
+    lookup = []
+    prev_source = float(frames[0])
+    max_shift = 0.0
+
+    for i in range(count):
+        target = smoothed_arc[i]
+        out_frame = frames[i]
+
+        lo = bisect.bisect_left(arc, target)
+        hi = bisect.bisect_right(arc, target) - 1
+
+        if hi > lo:
+            idx = min(max(i, lo), hi)
+            source = float(frames[idx])
+        elif lo <= 0:
+            source = float(frames[0])
+        elif lo >= count:
+            source = float(frames[-1])
+        else:
+            a, b = lo - 1, lo
+            span = arc[b] - arc[a]
+            u = 0.0 if span <= 0.0 else (target - arc[a]) / span
+            source = frames[a] + u * (frames[b] - frames[a])
+
+        if source < prev_source:
+            source = prev_source
+        if source > frames[-1]:
+            source = float(frames[-1])
+
+        lookup.append((out_frame, source))
+        prev_source = source
+
+        shift = abs(source - out_frame)
+        if shift > max_shift:
+            max_shift = shift
+
+    return lookup, max_shift
+
+
+def resample_positions(original_curve_data, lookup):
+    if not original_curve_data or not lookup:
         return []
 
-    scale = _motion_scale(original_curve_data)
-    if scale <= MOTION_EPS:
-        return [(frame, float(frame)) for _, _, frame in smoothed_curve_data]
+    frames = [p[2] for p in original_curve_data]
+    first = frames[0]
+    last = frames[-1]
+    count = len(original_curve_data)
 
-    weight_per_frame = _clamp(temporal_weight, *TEMPORAL_RANGE) * scale
-    original_count = len(original_curve_data)
+    result = []
+    for out_frame, source in lookup:
+        s = min(max(source, first), last)
+        idx = int(math.floor(s)) - first
+        if idx >= count - 1:
+            x, y, _ = original_curve_data[-1]
+        else:
+            u = s - frames[idx]
+            ax, ay, _ = original_curve_data[idx]
+            bx, by, _ = original_curve_data[idx + 1]
+            x = ax + u * (bx - ax)
+            y = ay + u * (by - ay)
+        result.append((x, y, out_frame))
 
-    lookup_data = []
-    prev_source_frame = float(original_curve_data[0][2])
-    start_index = 0
-
-    for target_x, target_y, target_frame in smoothed_curve_data:
-        while (start_index < original_count
-               and original_curve_data[start_index][2] < prev_source_frame):
-            start_index += 1
-
-        if start_index >= original_count:
-            start_index = original_count - 1
-
-        best_score = math.inf
-        best_index = start_index
-        best_dist = 0.0
-
-        for idx in range(start_index, original_count):
-            orig_x, orig_y, orig_frame = original_curve_data[idx]
-
-            if orig_frame > target_frame:
-                if (orig_frame - target_frame) * weight_per_frame >= best_score:
-                    break
-
-            spatial_dist = math.hypot(orig_x - target_x, orig_y - target_y)
-            score = spatial_dist + \
-                abs(orig_frame - target_frame) * weight_per_frame
-
-            if score < best_score:
-                best_score = score
-                best_index = idx
-                best_dist = spatial_dist
-
-        best_x, best_y, best_frame = original_curve_data[best_index]
-        source_frame = float(best_frame)
-
-        next_index = best_index + 1
-        if next_index < original_count:
-            next_x, next_y, next_frame = original_curve_data[next_index]
-            next_dist = math.hypot(next_x - target_x, next_y - target_y)
-            total = best_dist + next_dist
-            if total > 0.0:
-                blend = best_dist / total
-                source_frame = best_frame + blend * (next_frame - best_frame)
-
-        lookup_data.append((target_frame, source_frame))
-        prev_source_frame = source_frame
-        start_index = best_index
-
-    return lookup_data
+    return result
 
 
 def extend_lookup(lookup_data, seq_first, seq_last):
@@ -368,7 +428,8 @@ def extend_lookup(lookup_data, seq_first, seq_last):
 
     if track_last < seq_first or track_first > seq_last:
         return ([(f, float(f)) for f in range(seq_first, seq_last + 1)],
-                "Tracker range does not intersect sequence range. Identity retime.")
+                "Tracker range does not intersect sequence range. "
+                "Identity retime.")
 
     warning = None
     if track_first < seq_first or track_last > seq_last:
@@ -389,8 +450,7 @@ def extend_lookup(lookup_data, seq_first, seq_last):
 
 
 def write_results(gizmo, lookup_data, original_curve_data,
-                  smoothed_curve_data, seq_first, seq_last,
-                  input_range_info, smooth_range_info, warning_msg):
+                  smoothed_curve_data, seq_first, seq_last, stats, warning_msg):
     _write_scalar_curve(gizmo[K_LOOKUP], lookup_data, seq_first, seq_last)
 
     if original_curve_data:
@@ -413,8 +473,7 @@ def write_results(gizmo, lookup_data, original_curve_data,
                 node[name].clearAnimated()
                 node[name].setValue(value)
 
-    gizmo[K_INFO].setValue(
-        _format_info(input_range_info, smooth_range_info, warning_msg))
+    gizmo[K_INFO].setValue(_format_info(stats, warning_msg))
 
 
 def calculate():
@@ -427,7 +486,8 @@ def calculate():
 
     seq_first, seq_last, range_error = get_sequence_range(gizmo)
     if range_error:
-        gizmo[K_INFO].setValue(_format_info("-", "-", range_error))
+        gizmo[K_INFO].setValue(_format_info(
+            [("Input Range", "-"), ("Smooth Range", "-")], range_error))
         return
 
     input_range_info = "%d-%d" % (seq_first, seq_last)
@@ -437,21 +497,48 @@ def calculate():
 
     if original_curve_data is None:
         gizmo[K_INFO].setValue(_format_info(
-            input_range_info, "-", warning_msg))
+            [("Input Range", input_range_info), ("Smooth Range", "-")],
+            warning_msg))
         return
 
-    strength = gizmo[K_STRENGTH].value()
+    strength = int(_clamp(gizmo[K_STRENGTH].value(), *STRENGTH_RANGE))
     transition_ratio = gizmo[K_TRANS].value()
-    temporal_weight = gizmo[K_TEMPORAL].value()
 
-    smoothed_curve_data = smooth_curve(
+    half_period, reversals = _motion_period(
+        original_curve_data, REVERSAL_MIN_FRAMES)
+    suggested = int(_clamp(int(half_period / 2.0), *STRENGTH_RANGE))
+
+    arc, smoothed_arc, forced = smooth_arc_length(
         original_curve_data, strength, transition_ratio)
-    raw_lookup = lookup_curve(
-        original_curve_data, smoothed_curve_data, temporal_weight)
+    raw_lookup, max_shift = lookup_curve(
+        original_curve_data, arc, smoothed_arc)
+    smoothed_curve_data = resample_positions(original_curve_data, raw_lookup)
     lookup_data, extend_warning = extend_lookup(
         raw_lookup, seq_first, seq_last)
 
+    if reversals:
+        period_info = "%.1f frames" % half_period
+    else:
+        period_info = "n/a, no sustained reversal"
+
+    stats = [
+        ("Input Range", input_range_info),
+        ("Smooth Range", smooth_range_info),
+        ("Sustained Reversals", "%d" % reversals),
+        ("Motion Half-Period", period_info),
+        ("Suggested Strength", "%d" % suggested),
+        ("Max Retime", "%.2f frames" % max_shift),
+    ]
+
     warnings = [warning_msg]
+    if reversals and strength > suggested:
+        warnings.append(
+            "Strength %d is above the limit %d for this motion. "
+            "Direction changes may look jerky. Use %d or less."
+            % (strength, suggested, suggested))
+    if forced:
+        warnings.append(
+            "Monotonicity corrected %d sample(s) of the smoothed path." % forced)
     warnings.extend(check_retimers(gizmo))
     warnings.append(extend_warning)
     warning_msg = _join_warnings(warnings)
@@ -460,8 +547,7 @@ def calculate():
     undo.begin("DB_DeStrobe Calculate")
     try:
         write_results(gizmo, lookup_data, original_curve_data,
-                      smoothed_curve_data, seq_first, seq_last,
-                      input_range_info, smooth_range_info, warning_msg)
+                      smoothed_curve_data, seq_first, seq_last, stats, warning_msg)
     finally:
         undo.end()
 
