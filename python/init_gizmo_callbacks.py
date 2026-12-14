@@ -17,8 +17,6 @@ n['credits'].setValue(f"<font size=2 color=#C86A4A><b>DB_DeStrobe {tool_version}
 
 n['original_curve'].setFlag(0x0000000000000080)
 n['smoothed_curve'].setFlag(0x0000000000000080)
-n['temporal_weight'].setRange(0.1,10)
-n['temporal_weight'].setDefaultValue([2.5])
 n['lookup_curve'].clearFlag(0x0000000000000002)
 n['smooth_strength'].setFlag(0x0000000000000002)
 n['smooth_strength'].setRange(1,50)
